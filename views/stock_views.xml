@@ -8,7 +8,28 @@
             <field name="arch" type="xml">
                 <field name="picking_type_id" position="after">
                     <field name="code_contpaqi"/>
+                    <field name="status_contpaqi"/>
                 </field>
+
+                <xpath expr="//field[@name='move_ids_without_package']/tree//field[@name='quantity_done']" position="after">
+                    <field name="classification01" optional="hide"/>
+                    <field name="classification02" optional="hide"/>
+                    <field name="classification03" optional="hide"/>
+
+                    <field name="warehouse_contpaqi" optional="hide"/>
+                    <field name="warehouse2_contpaqi" optional="hide"/>
+                </xpath>
+
+                <xpath expr="//field[@name='move_ids_without_package']/form//field[@name='description_picking']" position="after">
+                    
+                    <field name="classification01" />
+                    <field name="classification02" />
+                    <field name="classification03" />
+
+                    <field name="warehouse_contpaqi" />
+                    <field name="warehouse2_contpaqi" />
+                    
+                </xpath>
             </field>
         </record>
 

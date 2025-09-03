@@ -1,38 +1,135 @@
 import logging
-from odoo import http
+from odoo import http, fields
 from odoo.http import request
+from datetime import datetime
 
 _logger = logging.getLogger(__name__)
 
 class ContpaqiDocumentController(http.Controller):
 
-    @http.route('/GetDocumentos/', type='json', auth='user', methods=['GET'], csrf=False)
+    # ---------------------------
+    # Helpers
+    # ---------------------------
+
+    def _build_move_list(self, stock):
+        """Construye lista de movimientos del picking"""
+        move_list = []
+        subtotal, taxes, total = 0, 0, 0
+        payment_term = ''
+
+        for line in stock.move_ids_without_package:
+            move_list.append({
+                "NoIdentificacion": line.id,
+                "Descripcion": line.name,
+                "ClaveSAT": "01010101",
+                "ClaveUnidad": line.product_uom.name,
+                "Cantidad": line.product_uom_qty,
+                "ValorUnitario": line.product_id.list_price,
+                "Almacen01": line.warehouse_contpaqi or '',
+                "Almacen02": line.warehouse2_contpaqi or '',
+                "Clasificacion01": line.classification01 or '',
+                "Clasificacion02": line.classification02 or '',
+                "Clasificacion03": line.classification03 or '',
+            })
+
+            # Si viene de una compra, calcular totales
+            if stock.purchase_id:
+                payment_term = (
+                    stock.purchase_id.payment_term_id.name
+                    if stock.purchase_id.payment_term_id else ''
+                )
+                for p_line in stock.purchase_id.order_line:
+                    if line.product_id == p_line.product_id:
+                        subtotal += p_line.price_subtotal
+                        total += p_line.price_total
+                        taxes = total - subtotal
+
+        return move_list, subtotal, taxes, total, payment_term
+
+    def _build_document_dict(self, stock):
+        """Construye el diccionario completo de un documento"""
+        move_list, subtotal, taxes, total, payment_term = self._build_move_list(stock)
+
+        return {
+            "Encabezado": {
+                "IdOdoo": stock.id,
+                "Estatus": stock.status_contpaqi,
+                "CodigoConceptoCi": stock.code_contpaqi,
+                "Serie": "",
+                "Folio": "",
+                "Fecha": stock.scheduled_date.strftime('%Y-%m-%d'),
+                "Vencimiento": stock.date_deadline.strftime('%Y-%m-%d') if stock.date_deadline else '',
+                "MetodoPago": "PUE",
+                "FormaPago": payment_term,
+                "UsoCFDI": "G01",
+                "Subtotal": subtotal,
+                "Impuestos": taxes,
+                "Total": total,
+                "TimeStamp": fields.Datetime.now().strftime('%Y-%m-%dT%H:%M:%S'),
+                "Observaciones": stock.note or '',
+                "Referencias": stock.origin or '',
+                "CTextoE01": stock.ctexte01_contpaqi or '',
+                "CTextoE02": stock.ctexte02_contpaqi or '',
+                "CTextoE03": stock.ctexte03_contpaqi or ''
+            },
+            "ClienteProveedor": {
+                "Codigo": stock.partner_id.id,
+                "Nombre": stock.partner_id.name,
+                "Rfc": stock.partner_id.vat or '',
+                "RegimenFiscal": stock.partner_id.l10n_mx_edi_fiscal_regime or '',
+                "Email": stock.partner_id.email or '',
+                "Telefono": stock.partner_id.phone or '',
+                "CodigoPostal": stock.partner_id.zip or '',
+                "Colonia": stock.partner_id.street2 or '',
+                "Calle": stock.partner_id.street_name or '',
+                "Exterior": "600",
+                "Interior": "A",
+                "Ciudad": stock.partner_id.city_id.name or '',
+                "Municipio": "Oaxaca de Juárez",
+                "Estado": stock.partner_id.state_id.name or '',
+                "Pais": stock.partner_id.country_id.name
+            },
+            "Movimientos": {
+                "Movimiento": move_list
+            }
+        }
+
+    # ---------------------------
+    # Endpoints
+    # ---------------------------
+
+    @http.route('/GetDocumentos/', type='json', auth='user', methods=['POST'], csrf=False)
     def get_documentos(self, **kwargs):
-        """
-        Endpoint que retorna los documentos de Odoo con estatus 0,2,3
-        para sincronizar con ContPAQi
-        """
         try:
-            # 🔎 Verificar que hay sesión activa
             uid = request.session.uid
             if not uid:
                 return {"error": "Usuario no autenticado"}
-            print("request ", request, "\n ")
-            print("session ", request.session, "\n ")
-            print("uid ", uid)
-            documents_list = []
 
-            self.get_contacts(request, False, documents_list)
-            self.get_purchase_orders(request, False, documents_list)
-            self.get_sale_orders(request, False, documents_list)
-            self.get_products(request, False, documents_list)
+            today = fields.Datetime.now()
+            data = request.jsonrequest
+            fecha_inicio, fecha_fin = data.get('fecha_inicio'), data.get('fecha_fin')
 
-            documentos = {
-                "Documentos": {
-                    "Documento": documents_list
-                }
-            }
-            return documentos
+            if fecha_inicio and fecha_fin:
+                try:
+                    fecha_inicio_obj = datetime.strptime(fecha_inicio, '%d-%m-%Y')
+                    fecha_fin_obj = datetime.strptime(fecha_fin, '%d-%m-%Y')
+                except ValueError:
+                    return {"error": "Formato de fecha inválido. Use DD-MM-YYYY"}
+
+                start_date = fecha_inicio_obj.strftime('%Y-%m-%d') + ' 00:00:00'
+                end_date = fecha_fin_obj.strftime('%Y-%m-%d') + ' 23:59:59'
+            else:
+                start_date = today.strftime('%Y-%m-%d') + ' 00:00:00'
+                end_date = today.strftime('%Y-%m-%d') + ' 23:59:59'
+
+            stocks = request.env['stock.picking'].search([
+                ('create_date', '>=', start_date),
+                ('create_date', '<=', end_date)
+            ])
+
+            documents = [self._build_document_dict(stock) for stock in stocks]
+
+            return {"Documentos": {"Documento": documents}}
 
         except Exception as e:
             _logger.error("Error en get_documentos: %s", str(e))
@@ -40,216 +137,55 @@ class ContpaqiDocumentController(http.Controller):
 
     @http.route('/GetDocumentosById/', type='json', auth='user', methods=['POST'], csrf=False)
     def get_documentos_by_id(self, **kwargs):
-        """
-        Endpoint que retorna los documentos (ventas y compras)
-        filtrados por un array de IDs
-        """
         try:
-            # 🔎 Verificar sesión
             uid = request.session.uid
             if not uid:
                 return {"error": "Usuario no autenticado"}
 
-            ids = kwargs.get("ArrayIds", [])
-            print("ids ", ids)
+            data = request.jsonrequest
+            ids = data.get("ArrayIds")
             if not ids:
                 return {"error": "Debe enviar ArrayIds con al menos un ID"}
 
-            documents_list = []
-            # --- Ventas (usamos helper) ---
-            self.get_sale_orders(request, ids, documents_list)
-            self.get_purchase_orders(request, ids, documents_list)
+            stocks = request.env['stock.picking'].search([('id', 'in', ids)])
+            documents = [self._build_document_dict(stock) for stock in stocks]
 
-            return {
-                "Documentos": {
-                    "Documento": documents_list
-                }
-            }
+            return {"Documentos": {"Documento": documents}}
 
         except Exception as e:
+            _logger.error("Error en get_documentos_by_id: %s", str(e))
             return {"error": str(e)}
-
-
-    def get_sale_orders(self, request, orders, documents_list):
-        """Construye documentos de ventas y los agrega a documents_list"""
-        if not orders:
-            sales = request.env['sale.order'].search([])
-        else:
-            sales = request.env['sale.order'].search([('id', 'in', orders)])
-
-        for sale in sales:
-            movimientos_sale_list = []
-            for line in sale.order_line:
-                movimientos_sale_list.append({
-                    "NoIdentificacion": line.product_id.default_code or '',
-                    "Descripcion": line.product_id.name or '',
-                    # "ClaveSAT": line.product_id.l10n_mx_edi_code or '01010101',
-                    # "ClaveUnidad": line.product_uom_id.l10n_mx_edi_code or '',
-                    "Cantidad": line.product_qty,
-                    "ValorUnitario": line.price_unit,
-                    "Almacen01": "1",
-                    "Almacen02": "1",
-                    "Clasificacion01": "MAT",
-                    "Clasificacion02": "CON",
-                    "Clasificacion03": "AMB"
-                })
-            
-            documents_list.append({
-                "Encabezado": {
-                    "IdOdoo": sale.id,
-                    "Estatus": "0",
-                    "CodigoConceptoCi": "",
-                    "Serie": "",
-                    "Folio": "",
-                    "Fecha": sale.date_order.strftime('%Y-%m-%d') if sale.date_order else '',
-                    "Vencimiento": sale.validity_date.strftime('%Y-%m-%d') if sale.validity_date else '',
-                    "MetodoPago": sale.payment_term_id.name,
-                    "FormaPago": "254",
-                    "UsoCFDI": "G01",
-                    "Subtotal": sale.amount_untaxed,
-                    "Impuestos": sale.amount_total - sale.amount_untaxed,
-                    "Total": sale.amount_total,
-                    "TimeStamp": "2025-01-09T12:14:46",
-                    "Observaciones": sale.note or '',
-                    "Referencias": sale.name,
-                    "CTextoE01": "Texto Extra 01",
-                    "CTextoE02": "Texto Extra 02",
-                    "CTextoE03": "Texto Extra 03"
-                },
-                "ClienteProveedor": {
-                    "Codigo": sale.partner_id.id,
-                    "Nombre": sale.partner_id.name or '',
-                    "Rfc": sale.partner_id.vat or '',
-                    "RegimenFiscal": sale.partner_id.l10n_mx_edi_fiscal_regime or '',
-                    "Email": sale.partner_id.email or '',
-                    "Telefono": sale.partner_id.phone or '',
-                    "CodigoPostal": sale.partner_id.zip or '',
-                    "Colonia": "",
-                    "Calle": sale.partner_id.street or '',
-                    "Exterior": "",
-                    "Interior": "",
-                    "Ciudad": sale.partner_id.city or '',
-                    "Municipio": "",
-                    "Estado": sale.partner_id.state_id.name if sale.partner_id.state_id else '',
-                    "Pais": sale.partner_id.country_id.name if sale.partner_id.country_id else '',
-                },
-                "Movimientos": {
-                    "Movimiento": movimientos_sale_list
-                }
-            })
-        return documents_list
-    
-    def get_purchase_orders(self, request, orders, documents_list):
-        """Construye documentos de compras y los agrega a documents_list"""
-        if not orders:
-            purchases = request.env['purchase.order'].search([])
-        else:
-            purchases = request.env['purchase.order'].search([('id', 'in', orders)])
         
-        for purchase in purchases:
-            # Construir lista de movimientos
-            movimientos_list = []
-            for line in purchase.order_line:
-                movimientos_list.append({
-                    "NoIdentificacion": line.product_id.default_code or '',
-                    "Descripcion": line.product_id.name or '',
-                    # "ClaveSAT": line.product_id.l10n_mx_edi_code or '01010101',
-                    # "ClaveUnidad": line.product_uom_id.l10n_mx_edi_code or '',
-                    "Cantidad": line.product_qty,
-                    "ValorUnitario": line.price_unit,
-                    "Almacen01": "1",
-                    "Almacen02": "1",
-                    "Clasificacion01": "MAT",
-                    "Clasificacion02": "CON",
-                    "Clasificacion03": "AMB"
-                })
+    @http.route('/UpdateEstatusDoctos/', type='json', auth='user', methods=['POST'], csrf=False)
+    def update_estatus_doctos(self, **kwargs):
+        try:
+            uid = request.session.uid
+            if not uid:
+                return {"error": "Usuario no autenticado"}
 
-            # Construir documento
-            documents_list.append({
-                "Encabezado": {
-                    "IdOdoo": purchase.id,
-                    "Estatus": "0",
-                    "CodigoConceptoCi": "",
-                    "Serie": "",
-                    "Folio": "",
-                    "Fecha": purchase.date_approve.strftime('%Y-%m-%d') if purchase.date_approve else '',
-                    "Vencimiento": purchase.date_planned.strftime('%Y-%m-%d') if purchase.date_planned else '',
-                    "MetodoPago": purchase.payment_term_id.name,
-                    "FormaPago": "254",
-                    "UsoCFDI": "G01",
-                    "Subtotal": purchase.amount_untaxed,
-                    "Impuestos": purchase.amount_total - purchase.amount_untaxed,
-                    "Total": purchase.amount_total,
-                    "TimeStamp": "2025-01-09T12:14:46",
-                    "Observaciones": purchase.notes or '',
-                    "Referencias": purchase.partner_ref,
-                    "CTextoE01": "Texto Extra 01",
-                    "CTextoE02": "Texto Extra 02",
-                    "CTextoE03": "Texto Extra 03"
-                },
-                "ClienteProveedor": {
-                    "Codigo": purchase.partner_id.id,
-                    "Nombre": purchase.partner_id.name or '',
-                    "Rfc": purchase.partner_id.vat or '',
-                    "RegimenFiscal": purchase.partner_id.l10n_mx_edi_fiscal_regime or '',
-                    "Email": purchase.partner_id.email or '',
-                    "Telefono": purchase.partner_id.phone or '',
-                    "CodigoPostal": purchase.partner_id.zip or '',
-                    "Colonia": "",
-                    "Calle": purchase.partner_id.street or '',
-                    "Exterior": "",
-                    "Interior": "",
-                    "Ciudad": purchase.partner_id.city or '',
-                    "Municipio": "",
-                    "Estado": purchase.partner_id.state_id.name if purchase.partner_id.state_id else '',
-                    "Pais": purchase.partner_id.country_id.name if purchase.partner_id.country_id else '',
-                },
-                "Movimientos": {
-                    "Movimiento": movimientos_list
-                }
-            })
-        return documents_list
+            data = request.jsonrequest
+            ids = data.get("ArrayIds")
+            upd = data.get("IdEstatusUPD")
 
-    def get_contacts(self, request, contacts, documents_list):
-        """Construye documentos de clientes y los agrega a documents_list"""
-        if not contacts:
-            partners = request.env['res.partner'].search([])
-        else:
-            partners = request.env['res.partner'].search([('id', 'in', contacts)])
+            if not ids:
+                return {"error": "Debe enviar ArrayIds con al menos un ID"}
 
-        for contact in partners:
-                documents_list.append({
-                    "ClienteProveedor": {
-                        "Codigo": contact.id,
-                        "Nombre": contact.name or '',
-                        "Rfc": contact.vat or '',
-                        "RegimenFiscal": contact.l10n_mx_edi_fiscal_regime or '',
-                        "Email": contact.email or '',
-                        "Telefono": contact.phone or '',
-                        "CodigoPostal": contact.zip or '',
-                        "Colonia": "",
-                        "Calle": contact.street or '',
-                        "Exterior": "",
-                        "Interior": "",
-                        "Ciudad": contact.city or '',
-                        "Municipio": "",
-                        "Estado": contact.state_id.name if contact.state_id else '',
-                        "Pais": contact.country_id.name if contact.country_id else '',
-                    }
-                })
-        return documents_list
-    
-    def get_products(self, request, items, documents_list):
-        """Construye documentos de productos/servicios y los agrega a documents_list"""
-        if not items:
-            products = request.env['product.template'].search([])
-        else:
-            products = request.env['product.template'].search([('id', 'in', items)])
+            # 🔎 Validar que upd sea número entero
+            try:
+                upd = int(upd)
+            except (ValueError, TypeError):
+                return {"error": "IdEstatusUPD debe ser un número entero"}
 
+            stocks = request.env['stock.picking'].search([('id', 'in', ids)])
+            
+            for stock in stocks:
+                stock.write({'status_contpaqi': upd})
 
-        return documents_list
+            return {"ok": True}
 
-
+        except Exception as e:
+            _logger.error("Error en update_estatus_doctos: %s", str(e))
+            return {"error": str(e)}
 
 
 
