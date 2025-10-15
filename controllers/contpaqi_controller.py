@@ -111,13 +111,20 @@ class ContpaqiDocumentController(http.Controller):
 
             if fecha_inicio and fecha_fin:
                 try:
-                    fecha_inicio_obj = datetime.strptime(fecha_inicio, '%d-%m-%Y')
-                    fecha_fin_obj = datetime.strptime(fecha_fin, '%d-%m-%Y')
+                    # Cambiar el formato para aceptar fecha y hora
+                    fecha_inicio_obj = datetime.strptime(fecha_inicio, '%d-%m-%Y %H:%M:%S')
+                    fecha_fin_obj = datetime.strptime(fecha_fin, '%d-%m-%Y %H:%M:%S')
                 except ValueError:
-                    return {"error": "Formato de fecha inválido. Use DD-MM-YYYY"}
+                    # Si falla, intentar con solo fecha (para backward compatibility)
+                    try:
+                        fecha_inicio_obj = datetime.strptime(fecha_inicio, '%d-%m-%Y')
+                        fecha_fin_obj = datetime.strptime(fecha_fin, '%d-%m-%Y')
+                    except ValueError:
+                        return {"error": "Formato de fecha inválido. Use DD-MM-YYYY o DD-MM-YYYY HH:MM:SS"}
 
-                start_date = fecha_inicio_obj.strftime('%Y-%m-%d') + ' 00:00:00'
-                end_date = fecha_fin_obj.strftime('%Y-%m-%d') + ' 23:59:59'
+                # Convertir a formato Odoo manteniendo la hora recibida
+                start_date = fecha_inicio_obj.strftime('%Y-%m-%d %H:%M:%S')
+                end_date = fecha_fin_obj.strftime('%Y-%m-%d %H:%M:%S')
             else:
                 start_date = today.strftime('%Y-%m-%d') + ' 00:00:00'
                 end_date = today.strftime('%Y-%m-%d') + ' 23:59:59'
@@ -180,6 +187,7 @@ class ContpaqiDocumentController(http.Controller):
             
             for stock in stocks:
                 stock.write({'status_contpaqi': upd})
+                
 
             return {"ok": True}
 
